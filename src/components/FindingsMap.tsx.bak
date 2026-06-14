@@ -1,0 +1,293 @@
+import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { STADIUMS_DATA } from '../data';
+import { ZoomIn, ZoomOut } from 'lucide-react';
+
+// Projection math for OpenStreetMap tiles (Web Mercator) — same approach used by InteractiveMap
+function projectMercator(lat: number, lon: number, zoom: number) {
+  const sinLat = Math.sin((lat * Math.PI) / 180);
+  const scale = 256 * Math.pow(2, zoom);
+  return {
+    x: ((lon + 180) / 360) * scale,
+    y: (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * scale,
+  };
+}
+
+// Rich findings for major-finding stadiums, derived from existing project research data.
+// Stadiums not listed here are standard markers with name-only tooltips.
+const MAJOR_FINDINGS: Record<string, { label: string; rows: { label: string; value: string }[]; finding: string }> = {
+  MetLife_NYNJ: {
+    label: 'New York Jersey Stadium',
+    rows: [
+      { label: 'Peak WBGT', value: '36.4°C' },
+      { label: 'Construction Period', value: 'Moderate Construction Period' },
+    ],
+    finding: 'Highest peak WBGT recorded during moderate construction period',
+  },
+  Gillette_Boston: {
+    label: 'Boston Stadium',
+    rows: [
+      { label: 'High-Risk Threshold Status', value: 'Did not cross high-risk limits under 20.8°C' },
+      { label: 'Peak WBGT (Concrete)', value: '38.2°C' },
+      { label: 'Peak WBGT (Turf)', value: '36.9°C' },
+    ],
+    finding: 'Highest construction-window WBGT values observed',
+  },
+  HardRock_Miami: {
+    label: 'Hardrock Stadium',
+    rows: [
+      { label: 'Working Days Exceeding WBGT Thresholds', value: '100%' },
+    ],
+    finding: 'Every recorded working day exceeded WBGT limits',
+  },
+  Mansfield_TX: {
+    label: 'Texas Mansfield Stadium',
+    rows: [
+      { label: 'Construction Duration', value: '170+ days' },
+    ],
+    finding: 'Highest number of construction working days recorded',
+  },
+};
+
+export default function FindingsMap() {
+  // Center of North America (Lat: 34.0, Lon: -97.0)
+  const [center, setCenter] = useState({ lat: 34.0, lon: -97.0 });
+  const [zoom, setZoom] = useState(4);
+  const mapRef = useRef<HTMLDivElement>(null);
+  const [dimensions, setDimensions] = useState({ width: 800, height: 450 });
+  const [isDragging, setIsDragging] = useState(false);
+  const dragStart = useRef({ x: 0, y: 0 });
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+
+  // Resize observer to keep the custom map responsive
+  useEffect(() => {
+    if (!mapRef.current) return;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        setDimensions({
+          width: entry.contentRect.width || 800,
+          height: entry.contentRect.height || 450,
+        });
+      }
+    });
+    observer.observe(mapRef.current);
+    return () => observer.disconnect();
+  }, []);
+
+  // Handle Drag-to-Pan
+  const handleMouseDown = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest('button')) return;
+    setIsDragging(true);
+    dragStart.current = { x: e.clientX, y: e.clientY };
+  };
+
+  const handleMouseMove = (e: React.MouseEvent) => {
+    if (!isDragging) return;
+    const dx = e.clientX - dragStart.current.x;
+    const dy = e.clientY - dragStart.current.y;
+    dragStart.current = { x: e.clientX, y: e.clientY };
+
+    const scale = 256 * Math.pow(2, zoom);
+    const dLon = -(dx / scale) * 360;
+    const dLat = (dy / scale) * 180;
+
+    setCenter((prev) => ({
+      lat: Math.max(-75, Math.min(75, prev.lat + dLat)),
+      lon: Math.max(-180, Math.min(180, prev.lon + dLon)),
+    }));
+  };
+
+  const handleMouseUp = () => {
+    setIsDragging(false);
+  };
+
+  const centerMercator = useMemo(() => {
+    return projectMercator(center.lat, center.lon, zoom);
+  }, [center, zoom]);
+
+  const tiles = useMemo(() => {
+    const leftPixel = centerMercator.x - dimensions.width / 2;
+    const topPixel = centerMercator.y - dimensions.height / 2;
+
+    const tileMinX = Math.floor(leftPixel / 256);
+    const tileMaxX = Math.floor((leftPixel + dimensions.width) / 256);
+    const tileMinY = Math.floor(topPixel / 256);
+    const tileMaxY = Math.floor((topPixel + dimensions.height) / 256);
+
+    const maxTilesCount = Math.pow(2, zoom);
+    const tileList: { key: string; x: number; y: number; src: string; left: number; top: number }[] = [];
+
+    for (let tx = tileMinX; tx <= tileMaxX; tx++) {
+      for (let ty = tileMinY; ty <= tileMaxY; ty++) {
+        if (ty < 0 || ty >= maxTilesCount) continue;
+        const wrappedX = ((tx % maxTilesCount) + maxTilesCount) % maxTilesCount;
+        tileList.push({
+          key: `${zoom}-${tx}-${ty}`,
+          x: tx,
+          y: ty,
+          src: `https://tile.openstreetmap.org/${zoom}/${wrappedX}/${ty}.png`,
+          left: tx * 256 - leftPixel,
+          top: ty * 256 - topPixel,
+        });
+      }
+    }
+    return tileList;
+  }, [centerMercator, zoom, dimensions]);
+
+  const projectedStadiums = useMemo(() => {
+    const leftPixel = centerMercator.x - dimensions.width / 2;
+    const topPixel = centerMercator.y - dimensions.height / 2;
+
+    return STADIUMS_DATA.map((st) => {
+      const pos = projectMercator(st.lat, st.lon, zoom);
+      return {
+        stadium: st,
+        left: pos.x - leftPixel,
+        top: pos.y - topPixel,
+      };
+    });
+  }, [centerMercator, zoom, dimensions]);
+
+  const hoveredEntry = useMemo(
+    () => projectedStadiums.find((p) => p.stadium.key === hoveredKey) || null,
+    [projectedStadiums, hoveredKey]
+  );
+
+  return (
+    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
+      <div
+        ref={mapRef}
+        className="w-full h-[60vh] md:h-[70vh] min-h-[420px] bg-sky-50 relative overflow-hidden select-none cursor-grab active:cursor-grabbing"
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+        onMouseLeave={handleMouseUp}
+      >
+        {/* Map Tiles Layer */}
+        {tiles.map((tile) => (
+          <img
+            key={tile.key}
+            src={tile.src}
+            alt=""
+            className="absolute pointer-events-none"
+            style={{
+              left: tile.left,
+              top: tile.top,
+              width: 256,
+              height: 256,
+            }}
+            onError={(e) => {
+              (e.target as HTMLElement).style.display = 'none';
+            }}
+          />
+        ))}
+
+        {/* Stadium Markers Layer */}
+        {projectedStadiums.map(({ stadium: st, left, top }) => {
+          if (left < -30 || left > dimensions.width + 30 || top < -30 || top > dimensions.height + 30) {
+            return null;
+          }
+
+          const isMajor = !!MAJOR_FINDINGS[st.key];
+
+          return (
+            <button
+              key={st.key}
+              type="button"
+              className="absolute focus:outline-hidden z-20"
+              style={{
+                left: `${left}px`,
+                top: `${top}px`,
+                width: '16px',
+                height: '16px',
+                marginLeft: '-8px',
+                marginTop: '-8px',
+              }}
+              onMouseEnter={() => setHoveredKey(st.key)}
+              onMouseLeave={() => setHoveredKey(null)}
+            >
+              {isMajor && (
+                <span className="absolute inset-0 rounded-full bg-red-500/50 animate-ping" />
+              )}
+              <span
+                className={`absolute inset-0 rounded-full ring-2 ring-white/80 shadow-md transition-transform hover:scale-120 ${
+                  isMajor ? 'bg-red-600' : 'bg-blue-800'
+                }`}
+              />
+            </button>
+          );
+        })}
+
+        {/* Map Action Floating Buttons */}
+        <div className="absolute top-4 right-4 z-40 bg-white/90 backdrop-blur-xs border border-slate-200/80 rounded-lg p-1 flex flex-col gap-1 shadow-sm">
+          <button
+            onClick={() => setZoom((z) => Math.min(12, z + 1))}
+            className="p-1 px-1.5 bg-white hover:bg-slate-50 text-slate-700 rounded-md transition"
+            title="Zoom In"
+          >
+            <ZoomIn className="w-4.5 h-4.5" />
+          </button>
+          <button
+            onClick={() => setZoom((z) => Math.max(3, z - 1))}
+            className="p-1 px-1.5 bg-white hover:bg-slate-50 text-slate-700 rounded-md border-t border-slate-100 transition"
+            title="Zoom Out"
+          >
+            <ZoomOut className="w-4.5 h-4.5" />
+          </button>
+        </div>
+
+        {/* Floating Instructions */}
+        <div className="absolute bottom-3 left-3 z-30 bg-white/90 backdrop-blur-xs border border-slate-200 rounded px-2.5 py-1 text-[10px] text-slate-600 shadow-xs pointer-events-none max-w-sm">
+          Drag to pan map. Scroll/buttons to zoom. Hover over a marker for stadium information.
+        </div>
+
+        {/* Legend */}
+        <div className="absolute bottom-3 right-3 z-30 bg-white/90 backdrop-blur-xs border border-slate-200 rounded px-2.5 py-1.5 text-[10px] text-slate-600 shadow-xs pointer-events-none flex items-center gap-3">
+          <span className="flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-full bg-blue-800 ring-2 ring-white shadow-sm"></span> Stadium
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-full bg-red-600 ring-2 ring-white shadow-sm"></span> Major Finding
+          </span>
+        </div>
+
+        {/* Hover Tooltip */}
+        {hoveredEntry && (() => {
+          const major = MAJOR_FINDINGS[hoveredEntry.stadium.key];
+          return (
+            <div
+              className="absolute z-50 bg-slate-900 border border-slate-800 text-white rounded p-3 text-xs shadow-lg pointer-events-none w-64"
+              style={{
+                left: `${hoveredEntry.left + 15}px`,
+                top: `${hoveredEntry.top - 15}px`,
+              }}
+            >
+              {major ? (
+                <>
+                  <div className="font-bold border-b border-slate-800 pb-1 mb-1.5 flex items-center justify-between">
+                    <span className="truncate pr-1">{major.label}</span>
+                    <span className="px-1 py-0.5 rounded text-[8px] font-bold bg-red-950 text-red-200">
+                      Major Finding
+                    </span>
+                  </div>
+                  <div className="space-y-1 text-slate-300 text-[11px]">
+                    {major.rows.map((row) => (
+                      <div key={row.label} className="flex justify-between gap-2">
+                        <span>{row.label}:</span>
+                        <span className="font-semibold text-white text-right">{row.value}</span>
+                      </div>
+                    ))}
+                    <div className="pt-1 mt-1 border-t border-slate-800/60 text-amber-300 font-medium leading-relaxed">
+                      {major.finding}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="font-bold">{hoveredEntry.stadium.name}</div>
+              )}
+            </div>
+          );
+        })()}
+      </div>
+    </div>
+  );
+}
